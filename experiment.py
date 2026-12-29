@@ -107,16 +107,21 @@ def rotate_each(x, ks):
 # ----------------------------------------------------------------------------
 # data
 # ----------------------------------------------------------------------------
-def load_data(path, canvas, device):
+def load_data(path, canvas, device, train_subset=0, test_subset=0):
     """Normalised CIFAR-10 on the device.
 
     canvas > 32 places each image in the top-left of a canvas x canvas frame of
     zeros (zero = the mean colour after normalisation). Rotations act on the
     whole canvas. See README for why the default canvas is 33.
+    The subset arguments keep only the first images; they exist for smoke tests.
     """
-    d = np.load(path)
+    d = dict(np.load(path))
     mean = d["x_train"].mean(axis=(0, 2, 3)) / 255.0
     std = d["x_train"].std(axis=(0, 2, 3)) / 255.0
+    if train_subset:
+        d["x_train"], d["y_train"] = d["x_train"][:train_subset], d["y_train"][:train_subset]
+    if test_subset:
+        d["x_test"], d["y_test"] = d["x_test"][:test_subset], d["y_test"][:test_subset]
 
     def prep(x):
         x = torch.from_numpy(x).float().div_(255.0)
@@ -178,7 +183,6 @@ def run(arm, seed, cfg, data, device, verbose=False):
     model.train()
     for epoch in range(cfg["epochs"]):
         perm = torch.randperm(n, generator=g_order).to(device)
-        epoch_losses = []
         for i in range(0, n, cfg["batch"]):
             idx = perm[i:i + cfg["batch"]]
             xb, yb = xtr[idx], ytr[idx]
@@ -195,18 +199,16 @@ def run(arm, seed, cfg, data, device, verbose=False):
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
-            epoch_losses.append(loss.detach())
-            lr_log[t], k_log[t] = lr, k
+            value = loss.item()     # reading the value each step also stops the GPU queue running ahead
+            if not math.isfinite(value):
+                raise FloatingPointError("non-finite loss: arm %s seed %d step %d" % (arm, seed, t))
+            loss_log[t], lr_log[t], k_log[t] = value, lr, k
             t += 1
-        chunk = torch.stack(epoch_losses).float().cpu().numpy()
-        if not np.isfinite(chunk).all():
-            raise FloatingPointError("non-finite loss: arm %s seed %d epoch %d" % (arm, seed, epoch))
-        loss_log[t - len(chunk):t] = chunk
         test_acc[epoch], test_loss[epoch] = evaluate(model, xte, yte)
         if verbose:
             print("    epoch %2d  train loss %.4f  test acc k=0..3: %s  (%.0fs)" % (
-                epoch + 1, chunk.mean(), " ".join("%.4f" % a for a in test_acc[epoch]),
-                time.time() - t0), flush=True)
+                epoch + 1, loss_log[t - steps_per_epoch:t].mean(),
+                " ".join("%.4f" % a for a in test_acc[epoch]), time.time() - t0), flush=True)
 
     return dict(loss=loss_log, lr=lr_log, k=k_log, test_acc=test_acc, test_loss=test_loss,
                 steps_per_epoch=steps_per_epoch, seconds=time.time() - t0)
@@ -251,15 +253,20 @@ def main():
     ap.add_argument("--out", default="runs")
     ap.add_argument("--device", default="auto")
     ap.add_argument("--verbose", action="store_true", help="print every epoch")
+    ap.add_argument("--train-subset", type=int, default=0, help="smoke tests only: use the first N training images")
+    ap.add_argument("--test-subset", type=int, default=0, help="smoke tests only: use the first N test images")
     args = ap.parse_args()
 
     cfg = dict(epochs=args.epochs, batch=args.batch, lr=args.lr, momentum=args.momentum,
                wd=args.wd, warmup_epochs=args.warmup_epochs, canvas=args.canvas,
+               train_subset=args.train_subset, test_subset=args.test_subset,
                hold=HOLD, period=P, lr_mod=LR_MOD, torch=torch.__version__)
     device = pick_device(args.device)
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    data = load_data(args.data, args.canvas, device)
+    data = load_data(args.data, args.canvas, device, args.train_subset, args.test_subset)
 
     # Seeds in the outer loop: an interrupted sweep still holds complete A/B/C triples.
     todo = [(s, a) for s in parse_seeds(args.seeds) for a in args.arms

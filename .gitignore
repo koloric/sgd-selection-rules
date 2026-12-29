@@ -3,3 +3,6 @@ data/
 __pycache__/
 *.tmp
 .DS_Store
+runs_smoke/
+results_smoke/
+runs_timing/
